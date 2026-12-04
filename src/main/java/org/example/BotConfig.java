@@ -38,4 +38,12 @@ public class BotConfig {
         }
         return channelId.trim();
     }
+
+    public String getBotUsername(){
+        String botUsername = props.getProperty("bot.username");
+        if (botUsername == null || botUsername.isBlank()){
+            throw new IllegalStateException("bot.username is not found");
+        }
+        return botUsername.trim();
+    }
 }
