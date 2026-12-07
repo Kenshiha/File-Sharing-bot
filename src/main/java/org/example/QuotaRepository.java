@@ -8,7 +8,7 @@ import java.sql.*;
 public class QuotaRepository {
     private static final String DB_URL = "jdbc:sqlite:fileshare.db";
     private final int defaultLimit;
-
+    private String USER_QUOTA  = "user_quotas";
     public record UserQuota(long userId, int usedCount, int maxLimit){
         public boolean hasRemaining(){
             return usedCount < maxLimit;
@@ -17,7 +17,9 @@ public class QuotaRepository {
     public QuotaRepository(int defaultLimit){
         this.defaultLimit = defaultLimit;
         initTable();
+
     }
+
 
     private void initTable(){
         String sql = """
