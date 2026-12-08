@@ -2,38 +2,106 @@ package org.example;
 
 import org.telegram.telegrambots.client.okhttp.OkHttpTelegramClient;
 import org.telegram.telegrambots.longpolling.util.LongPollingSingleThreadUpdateConsumer;
+import org.telegram.telegrambots.meta.api.methods.AnswerPreCheckoutQuery;
 import org.telegram.telegrambots.meta.api.methods.CopyMessage;
+import org.telegram.telegrambots.meta.api.methods.invoices.SendInvoice;
 import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
 import org.telegram.telegrambots.meta.api.methods.updatingmessages.DeleteMessage;
 import org.telegram.telegrambots.meta.api.objects.MessageId;
 import org.telegram.telegrambots.meta.api.objects.Update;
+import org.telegram.telegrambots.meta.api.objects.message.Message;
+import org.telegram.telegrambots.meta.api.objects.payments.LabeledPrice;
+import org.telegram.telegrambots.meta.api.objects.payments.PreCheckoutQuery;
+import org.telegram.telegrambots.meta.api.objects.payments.SuccessfulPayment;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
 import org.telegram.telegrambots.meta.generics.TelegramClient;
 
 import java.util.*;
+import java.util.List;
 import java.util.concurrent.*;
 
 public class BotHandler implements LongPollingSingleThreadUpdateConsumer {
     private final TelegramClient client;
     private final String storageChannelId;
-    private static final List<Integer> CHANNEL_MESSAGE_IDS = List.of(2,3,4,5);
-    private static final int RANDOM_COUNT = 3;
     private final String botUsername;
+    private final ScheduledExecutorService deleteSchedular = Executors.newScheduledThreadPool(2);
+    private final QuotaRepository quotaRepository = new QuotaRepository(20);
+    private final List<Integer> availablePostIds = Collections.synchronizedList(new ArrayList<>());
+
+    private static final int INITIAL_SEED_MAX = 3011;
+    private static final int RANDOM_COUNT = 10;
+
+    private static final int STAR_QUOTA_BONUS = 20;
+    private static final int STAR_QUOTA_PRICE = 1;
+    private static final String QUOTA_PAYLOAD_PREFIX = "quota_plus_";
+
     private final Map<String, Integer> singleLinks = new ConcurrentHashMap<>();
     private final Set<Long> waitingForGenLink = ConcurrentHashMap.newKeySet();
     private final Map<Long, BatchDraft> batchDrafts = new ConcurrentHashMap<>();
     private final Map<String, List<Integer>> batchLinks = new ConcurrentHashMap<>();
-    private final ScheduledExecutorService deleteSchedular = Executors.newScheduledThreadPool(2);
+
 
     public BotHandler(String token, String storageChannelId, String botUsername) {
         this.client = new OkHttpTelegramClient(token);
         this.storageChannelId = storageChannelId;
         this.botUsername = botUsername;
+        this.availablePostIds.addAll(quotaRepository.loadAllPostIds());
+        if (this.availablePostIds.isEmpty()){
+            for (int id = 1; id <= INITIAL_SEED_MAX; id++){
+                if(quotaRepository.addPostId(id)){
+                    this.availablePostIds.add(id);
+                }
+            }
+        }
     }
 
     @Override
     public void consume(Update update){
-        if (!update.hasMessage() || !update.getMessage().hasText()){
+        if (update.hasPreCheckoutQuery()){
+            PreCheckoutQuery query = update.getPreCheckoutQuery();
+            AnswerPreCheckoutQuery answer = AnswerPreCheckoutQuery.builder()
+                    .preCheckoutQueryId(query.getId())
+                    .ok(true)
+                    .build();
+            try {
+                client.execute(answer);
+            }catch (TelegramApiException e){
+
+            }
+            return;
+        }
+
+        if (update.hasChannelPost()){
+            Message channelPost = update.getChannelPost();
+            if (String.valueOf(channelPost.getChatId()).equals(storageChannelId) && channelPost.getMessageId() != null){
+                int msgId = channelPost.getMessageId();
+                if (quotaRepository.addPostId(msgId)){
+                    availablePostIds.add(msgId);
+                }
+            }
+            return;
+        }
+
+        if (!update.hasMessage()){
+            return;
+        }
+            Message msg = update.getMessage();
+
+            if (msg.hasSuccessfulPayment() && msg.getFrom() != null){
+                SuccessfulPayment payment = msg.getSuccessfulPayment();
+                String payload = payment.getInvoicePayload();
+                long buyerId = msg.getFrom().getId();
+                String buyerChatId = String.valueOf(msg.getChatId());
+
+                if (payload != null && payload.startsWith(QUOTA_PAYLOAD_PREFIX)){
+                    int bonus = Integer.parseInt(payload.substring(QUOTA_PAYLOAD_PREFIX.length()));
+                    int updatedLimit = quotaRepository.addLimit(buyerId, bonus);
+                    QuotaRepository.UserQuota updated = quotaRepository.getOrCreate(buyerId);
+                    sendtext(buyerChatId, "Congrats!! You Unlock more media.");
+                }
+                return;
+            }
+        if (!msg.hasText() || msg.getFrom() == null){
             return;
         }
         String chatId = String.valueOf(update.getMessage().getChatId());
@@ -111,30 +179,63 @@ public class BotHandler implements LongPollingSingleThreadUpdateConsumer {
 
             Integer msgId = singleLinks.get(code);
             if(msgId != null){
-                copyMessageToChat(chatId, msgId);
-                sendtext(chatId, "This post will be deleted in 5 min. Take backup!.");
+                QuotaRepository.UserQuota quota = quotaRepository.getOrCreate(userId);
+                int remaining = quota.maxLimit() - quota.usedCount();
+                if (remaining <= 0){
+                    sendQuotaExhaustedInvoice(chatId, userId, quota);
+                    return;
+                }
+
+                if(copyMessageToChat(chatId, msgId)) {
+                    quotaRepository.incrementUsed(userId, 1);
+                    sendtext(chatId, "This post will be deleted in 5 min. Take backup!.");
+                }
                 return;
             }
+
             List<Integer> batchIds =  batchLinks.get(code);
             if (batchIds != null){
-                for (int msgIds : batchIds){
-                    copyMessageToChat(chatId, msgIds);
+                QuotaRepository.UserQuota quota = quotaRepository.getOrCreate(userId);
+                int remaining = quota.maxLimit() - quota.usedCount();
+                if (remaining <= 0){
+                    sendQuotaExhaustedInvoice(chatId,userId, quota);
+                    return;
                 }
-                sendtext(chatId, "This post will be deleted in 5 min. Take backup!.");
+                int sentCount = 0;
+                for (int batchMsgId : batchIds){
+                    if (sentCount >= remaining){
+                        break;
+                    }
+                    if(copyMessageToChat(chatId, batchMsgId)){
+                        sentCount++;
+                    }
+                }
+                if (sentCount > 0){
+                    quotaRepository.incrementUsed(userId, sentCount);
+                    sendtext(chatId, "This post will be deleted in 5 min. Take backup!.");
+                }
+                if (sentCount < batchIds.size() && quotaRepository.getOrCreate(userId).usedCount() >= quotaRepository.getOrCreate(userId).maxLimit()){
+                    sendQuotaExhaustedInvoice(chatId, userId, quotaRepository.getOrCreate(userId));
+                }
                 return;
             }
             sendtext(chatId, "Invalid linkor expired.");
+            return;
         }
+
         // Send random media or message from storage channel.
         if (text.equalsIgnoreCase("/random")){
-            sendRandomFile(chatId);
-            sendtext(chatId, "This post will be deleted in 5 min. Take backup!.");
+            if(sendRandomFile(chatId, userId)) {
+                sendtext(chatId, "This post will be deleted in 5 min. Take backup!.");
+
+            }
             return;
         }
         //Send only single media or message from storage channel
         if (text.equalsIgnoreCase("/single")){
-            sendSingleFile(chatId);
-            sendtext(chatId, "This post will be deleted in 5 min. Take backup!.");
+            if(sendSingleFile(chatId, userId)) {
+                sendtext(chatId, "This post will be deleted in 5 min. Take backup!.");
+            }
             return;
         }
 
@@ -165,33 +266,73 @@ public class BotHandler implements LongPollingSingleThreadUpdateConsumer {
             e.printStackTrace();
         }
     }
-
-    private void sendSingleFile(String chatId){
-        if(CHANNEL_MESSAGE_IDS.isEmpty()){
-            sendtext(chatId, "No channel message ID configured yet");
-            return;
+//Send only one file
+    private boolean sendSingleFile(String chatId, long userId){
+        QuotaRepository.UserQuota quota = quotaRepository.getOrCreate(userId);
+        int remaining = quota.maxLimit() - quota.usedCount();
+        if (remaining <= 0){
+            sendQuotaExhaustedInvoice(chatId, userId, quota);
+            return false;
         }
-        int randomIndex = ThreadLocalRandom.current().nextInt(CHANNEL_MESSAGE_IDS.size());
-        int selectedId = CHANNEL_MESSAGE_IDS.get(randomIndex);
-        copyMessageToChat(chatId, selectedId);
+
+        List<Integer> snapshot;
+        synchronized (availablePostIds){
+            if (availablePostIds.isEmpty()){
+                sendtext(chatId, "No channel id configured yet");
+                return false;
+            }
+            snapshot = new ArrayList<>(availablePostIds);
+        }
+
+        Collections.shuffle(snapshot, ThreadLocalRandom.current());
+        for(int candidateId : snapshot){
+            if (copyMessageToChat(chatId, candidateId)){
+                quotaRepository.incrementUsed(userId, 1);
+                return true;
+            }
+        }
+        sendtext(chatId, "Could not deliver a post right now.");
+        return false;
     }
-
-    private void sendRandomFile(String chatId){
-        if (CHANNEL_MESSAGE_IDS.isEmpty()){
-            sendtext(chatId, "No channel's ID configure yet");
-            return;
+// Send random files up to limit
+    private boolean sendRandomFile(String chatId, long userId){
+        QuotaRepository.UserQuota quota = quotaRepository.getOrCreate(userId);
+        int remaining = quota.maxLimit() - quota.usedCount();
+        if (remaining <= 0){
+            sendQuotaExhaustedInvoice(chatId, userId, quota);
+            return false;
         }
 
-        List<Integer> shuffled = new ArrayList<>(CHANNEL_MESSAGE_IDS);
-        Collections.shuffle(shuffled);
-
-        int limit = Math.min(RANDOM_COUNT, shuffled.size());
-        for (int i = 0; i < limit; i++){
-            copyMessageToChat(chatId, shuffled.get(i));
+        List<Integer> snapshot;
+        synchronized (availablePostIds){
+            if (availablePostIds.isEmpty()){
+                sendtext(chatId, "No Post available right now.");
+                return false;
+            }
+            snapshot = new ArrayList<>(availablePostIds);
         }
+       // List<Integer> shuffled = new ArrayList<>(availablePostIds);
+        Collections.shuffle(snapshot, ThreadLocalRandom.current());
+
+        int targetCount = Math.min(RANDOM_COUNT, remaining);
+        int sentCount = 0;
+        for (int postId : snapshot){
+            if (sentCount >= targetCount){
+                break;
+            }
+            if (copyMessageSafely(chatId, postId)){
+                sentCount++;
+            }
+        }
+        if (sentCount > 0){
+            quotaRepository.incrementUsed(userId, sentCount);
+            return true;
+        }
+        sendtext(chatId,"Could not deliver post right now.");
+        return false;
     }
-
-    private void copyMessageToChat(String chatId, int messageId){
+    //Send message and delete it.
+    private boolean copyMessageToChat(String chatId, int messageId){
         CopyMessage copy = CopyMessage.builder()
                 .chatId(chatId)
                 .fromChatId(storageChannelId)
@@ -203,12 +344,15 @@ public class BotHandler implements LongPollingSingleThreadUpdateConsumer {
             if (sent != null && sent.getMessageId() != null){
                 int sentMsgId = Math.toIntExact(sent.getMessageId());
                 scheduleDelete(chatId, sentMsgId, 5);
+                return true;
             }
+            return false;
         }catch (TelegramApiException e){
             e.printStackTrace();
+            return false;
         }
     }
-
+    // Delete msg after certain time
     private void scheduleDelete(String chatId, int messageId, long delayMinutes){
         deleteSchedular.schedule(() -> {
             try {
@@ -235,6 +379,43 @@ public class BotHandler implements LongPollingSingleThreadUpdateConsumer {
             this.step = step;
         }
     }
+    // if any message is deleted it will ignore it.
+    private boolean copyMessageSafely(String chatId, int messageId){
+        CopyMessage copy = CopyMessage.builder()
+                .chatId(chatId)
+                .fromChatId(storageChannelId)
+                .messageId(messageId)
+                .build();
 
+        try {
+            MessageId sent = client.execute(copy);
+            if (sent != null && sent.getMessageId() != null){
+                int sentMsgId = Math.toIntExact(sent.getMessageId());
+                scheduleDelete(chatId, sentMsgId, 5);
+                return true;
+            }
+            return false;
+        }catch (TelegramApiException e){
+            return false;
+        }
+    }
+    // Using stars for limit extension invoice.
+    private void sendQuotaExhaustedInvoice(String chatId, long userId, QuotaRepository.UserQuota quota){
+        SendInvoice invoice = SendInvoice.builder()
+                .chatId(chatId)
+                .title("Unlock More Media Quota")
+                .description("You Used "+ quota.usedCount() + " of " + quota.maxLimit() + "Just Pay 1 ⭐ to get more.")
+                .payload(QUOTA_PAYLOAD_PREFIX + STAR_QUOTA_BONUS)
+                .providerToken("")
+                .currency("XTR")
+                .prices(List.of(new LabeledPrice("+" + STAR_QUOTA_BONUS + " Media Quota", STAR_QUOTA_PRICE)))
+                .build();
+
+        try {
+            client.execute(invoice);
+        }catch (TelegramApiException e){
+            sendtext(chatId, "Quota reached (" + quota.usedCount() + "/" + quota.maxLimit() + "). Could not send star invoice right now");
+        }
+    }
 
 }
