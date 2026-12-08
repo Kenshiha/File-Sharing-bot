@@ -247,7 +247,7 @@ public class BotHandler implements LongPollingSingleThreadUpdateConsumer {
 
     private String handleText(String text){
         if(text.equalsIgnoreCase("Hi") || text.equalsIgnoreCase("/start")){
-            return "Hey bot is up and Running";
+            return "Hello!. use /single or /random to get content.";
         }
         if(text.equalsIgnoreCase("/help")){
             return "Available now: hi, /start, /help";
